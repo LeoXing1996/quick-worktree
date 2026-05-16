@@ -1,0 +1,48 @@
+{
+  "name": "quick-worktree",
+  "displayName": "Quick Worktree",
+  "description": "Quickly create git worktrees and open them in VS Code",
+  "version": "0.0.2",
+  "publisher": "zhening",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "quick-worktree.createWorktree",
+        "title": "Quick Worktree: Create New Worktree"
+      }
+    ],
+    "configuration": {
+      "title": "Quick Worktree",
+      "properties": {
+        "quick-worktree.copyPaths": {
+          "type": "array",
+          "default": [],
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "markdownDescription": "Workspace-relative files or directories to copy from the source workspace into each new worktree after creation. Example: `[\".env\", \".vscode/settings.json\"]`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/node": "^18.x",
+    "@types/vscode": "^1.80.0",
+    "typescript": "^5.0.0"
+  }
+}
