@@ -2,7 +2,7 @@
   "name": "quick-worktree",
   "displayName": "Quick Worktree",
   "description": "Quickly create git worktrees and open them in VS Code",
-  "version": "0.0.2",
+  "version": "0.0.5",
   "publisher": "zhening",
   "engines": {
     "vscode": "^1.80.0"
@@ -16,7 +16,11 @@
     "commands": [
       {
         "command": "quick-worktree.createWorktree",
-        "title": "Quick Worktree: Create New Worktree"
+        "title": "Quick Worktree: Create Worktree"
+      },
+      {
+        "command": "quick-worktree.createWorktreeAtCustomLocation",
+        "title": "Quick Worktree: Create Worktree at Custom Location"
       }
     ],
     "configuration": {

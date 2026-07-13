@@ -1,6 +1,8 @@
 .vscode/**
 .vscode-test/**
+.claude/**
 src/**
+AGENTS.md
 .gitignore
 tsconfig.json
 **/*.map

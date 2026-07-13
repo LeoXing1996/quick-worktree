@@ -11,96 +11,328 @@ type CopyResult = {
     failed: { relativePath: string; message: string }[];
 };
 
+type WorktreeTarget = {
+    branchName: string;
+    remoteRef?: string;
+    mode: 'new' | 'local' | 'remote';
+};
+
+type BranchQuickPickItem = vscode.QuickPickItem & {
+    target?: WorktreeTarget;
+    existingWorktreePath?: string;
+};
+
+type LocalBranch = {
+    name: string;
+    worktreePath?: string;
+};
+
+type RemoteBranch = {
+    name: string;
+    localName: string;
+};
+
 export function activate(context: vscode.ExtensionContext) {
-    const disposable = vscode.commands.registerCommand('quick-worktree.createWorktree', async () => {
-        // Get the current workspace folder (git repository)
-        const workspaceFolders = vscode.workspace.workspaceFolders;
-        if (!workspaceFolders || workspaceFolders.length === 0) {
-            vscode.window.showErrorMessage('No workspace folder open. Please open a git repository first.');
+    const createWorktreeCommand = vscode.commands.registerCommand(
+        'quick-worktree.createWorktree',
+        () => createWorktree(false)
+    );
+    const createWorktreeAtCustomLocationCommand = vscode.commands.registerCommand(
+        'quick-worktree.createWorktreeAtCustomLocation',
+        () => createWorktree(true)
+    );
+
+    context.subscriptions.push(createWorktreeCommand, createWorktreeAtCustomLocationCommand);
+}
+
+async function createWorktree(alwaysChooseLocation: boolean): Promise<void> {
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (!workspaceFolders || workspaceFolders.length === 0) {
+        vscode.window.showErrorMessage('No workspace folder open. Please open a git repository first.');
+        return;
+    }
+
+    const repoPath = workspaceFolders[0].uri.fsPath;
+
+    try {
+        await execGit(['rev-parse', '--git-dir'], repoPath);
+    } catch {
+        vscode.window.showErrorMessage('Current workspace is not a git repository.');
+        return;
+    }
+
+    const configuredCopyPaths = getConfiguredCopyPaths(repoPath);
+    if (!configuredCopyPaths) {
+        return;
+    }
+
+    try {
+        const target = await selectWorktreeTarget(repoPath, alwaysChooseLocation);
+        if (!target) {
             return;
         }
 
-        const repoPath = workspaceFolders[0].uri.fsPath;
-
-        // Check if it's a git repository
-        try {
-            await execGit(['rev-parse', '--git-dir'], repoPath);
-        } catch {
-            vscode.window.showErrorMessage('Current workspace is not a git repository.');
+        const worktreePath = await chooseWorktreePath(
+            getDefaultWorktreePath(target.branchName),
+            alwaysChooseLocation
+        );
+        if (!worktreePath) {
             return;
         }
 
-        const configuredCopyPaths = getConfiguredCopyPaths(repoPath);
-        if (!configuredCopyPaths) {
-            return;
-        }
+        let copyResult: CopyResult = createEmptyCopyResult();
 
-        // Prompt for branch name
-        const branchName = await vscode.window.showInputBox({
-            prompt: 'Enter the new branch name',
-            placeHolder: 'feature/my-new-feature',
-            validateInput: (value) => {
-                if (!value || value.trim() === '') {
-                    return 'Branch name cannot be empty';
-                }
-                if (/\s/.test(value)) {
-                    return 'Branch name cannot contain spaces';
-                }
-                return null;
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Creating worktree for branch "${target.branchName}"...`,
+            cancellable: false
+        }, async (progress) => {
+            progress.report({ message: 'Adding worktree' });
+            await execGit(getWorktreeAddArgs(target, worktreePath), repoPath);
+
+            if (configuredCopyPaths.length > 0) {
+                progress.report({ message: 'Copying configured paths' });
+                copyResult = await copyConfiguredPaths(repoPath, worktreePath, configuredCopyPaths);
             }
         });
 
-        if (!branchName) {
-            return; // User cancelled
+        showCopyWarnings(copyResult);
+
+        const copiedSuffix = copyResult.copied.length > 0
+            ? ` Copied ${copyResult.copied.length} configured path(s).`
+            : '';
+        const selection = await vscode.window.showInformationMessage(
+            `Worktree created at ${worktreePath}.${copiedSuffix}`,
+            'Open in New Window'
+        );
+        if (selection === 'Open in New Window') {
+            await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktreePath), true);
         }
+    } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        vscode.window.showErrorMessage(`Failed to create worktree: ${errorMessage}`);
+    }
+}
 
-        // Create worktree path in home directory
-        const homeDir = os.homedir();
-        const worktreePath = path.join(homeDir, branchName);
+async function selectWorktreeTarget(
+    repoPath: string,
+    alwaysChooseLocation: boolean
+): Promise<WorktreeTarget | undefined> {
+    const [localBranches, remoteBranches] = await Promise.all([
+        getLocalBranches(repoPath),
+        getRemoteBranches(repoPath)
+    ]);
+    const localBranchNames = new Set(localBranches.map(branch => branch.name));
+    const remoteOnlyBranches = remoteBranches.filter(branch => !localBranchNames.has(branch.localName));
+    const items: BranchQuickPickItem[] = [
+        {
+            label: '$(add) Create new branch...',
+            description: alwaysChooseLocation
+                ? 'Create a branch and choose location'
+                : 'Create a branch and worktree',
+            alwaysShow: true,
+            target: { branchName: '', mode: 'new' }
+        }
+    ];
 
-        try {
-            let copyResult: CopyResult = createEmptyCopyResult();
+    if (localBranches.length > 0) {
+        items.push({ label: 'Local branches', kind: vscode.QuickPickItemKind.Separator });
+        items.push(...localBranches.map(branch => {
+            const worktreePath = branch.worktreePath;
+            return {
+                label: `$(git-branch) ${branch.name}`,
+                description: worktreePath
+                    ? 'In use'
+                    : getWorktreePathDescription(branch.name, alwaysChooseLocation),
+                detail: worktreePath ? `Checked out at ${worktreePath}` : undefined,
+                target: { branchName: branch.name, mode: 'local' as const },
+                existingWorktreePath: worktreePath
+            };
+        }));
+    }
 
-            // Show progress
-            await vscode.window.withProgress({
-                location: vscode.ProgressLocation.Notification,
-                title: `Creating worktree for branch "${branchName}"...`,
-                cancellable: false
-            }, async (progress) => {
-                // Run git worktree add -b <branch> <path>
-                progress.report({ message: 'Adding worktree' });
-                await execGit(['worktree', 'add', '-b', branchName, worktreePath], repoPath);
+    if (remoteOnlyBranches.length > 0) {
+        items.push({ label: 'Remote branches', kind: vscode.QuickPickItemKind.Separator });
+        items.push(...remoteOnlyBranches.map(branch => ({
+            label: `$(cloud) ${branch.name}`,
+            description: `Creates local ${branch.localName}`,
+            detail: getWorktreePathDescription(branch.localName, alwaysChooseLocation),
+            target: {
+                branchName: branch.localName,
+                remoteRef: branch.name,
+                mode: 'remote' as const
+            }
+        })));
+    }
 
-                if (configuredCopyPaths.length > 0) {
-                    progress.report({ message: 'Copying configured paths' });
-                    copyResult = await copyConfiguredPaths(repoPath, worktreePath, configuredCopyPaths);
-                }
-            });
+    const selected = await vscode.window.showQuickPick(items, {
+        title: alwaysChooseLocation ? 'Create Worktree at Custom Location' : 'Create Worktree',
+        placeHolder: 'Select an existing branch or create a new one',
+        matchOnDescription: true,
+        matchOnDetail: true
+    });
 
-            showCopyWarnings(copyResult);
+    if (!selected?.target) {
+        return undefined;
+    }
 
-            const copiedSuffix = copyResult.copied.length > 0
-                ? ` Copied ${copyResult.copied.length} configured path(s).`
-                : '';
+    if (selected.existingWorktreePath) {
+        const action = await vscode.window.showInformationMessage(
+            `Branch "${selected.target.branchName}" is already checked out at ${selected.existingWorktreePath}.`,
+            'Open Worktree'
+        );
+        if (action === 'Open Worktree') {
+            await vscode.commands.executeCommand(
+                'vscode.openFolder',
+                vscode.Uri.file(selected.existingWorktreePath),
+                true
+            );
+        }
+        return undefined;
+    }
 
-            vscode.window.showInformationMessage(
-                `Worktree created at ${worktreePath}.${copiedSuffix}`,
-                'Open in New Window'
-            ).then(selection => {
-                if (selection === 'Open in New Window') {
-                    // Open the new worktree in a new VS Code window
-                    const uri = vscode.Uri.file(worktreePath);
-                    vscode.commands.executeCommand('vscode.openFolder', uri, true);
-                }
-            });
+    if (selected.target.mode === 'new') {
+        const branchName = await promptForNewBranchName(repoPath);
+        return branchName ? { branchName, mode: 'new' } : undefined;
+    }
 
-        } catch (error) {
-            const errorMessage = error instanceof Error ? error.message : String(error);
-            vscode.window.showErrorMessage(`Failed to create worktree: ${errorMessage}`);
+    return selected.target;
+}
+
+function getWorktreePathDescription(branchName: string, alwaysChooseLocation: boolean): string {
+    return alwaysChooseLocation
+        ? 'Choose location after selecting branch'
+        : formatHomePath(getDefaultWorktreePath(branchName));
+}
+
+async function getLocalBranches(repoPath: string): Promise<LocalBranch[]> {
+    const output = await execGit([
+        'for-each-ref',
+        '--format=%(refname:short)%00%(worktreepath)',
+        'refs/heads'
+    ], repoPath);
+
+    return output
+        .split('\n')
+        .filter(Boolean)
+        .map(line => {
+            const [name, worktreePath] = line.split('\0');
+            return { name, worktreePath: worktreePath || undefined };
+        })
+        .sort((left, right) => left.name.localeCompare(right.name));
+}
+
+async function getRemoteBranches(repoPath: string): Promise<RemoteBranch[]> {
+    const output = await execGit([
+        'for-each-ref',
+        '--format=%(refname:short)%00%(symref)',
+        'refs/remotes'
+    ], repoPath);
+
+    return output
+        .split('\n')
+        .filter(Boolean)
+        .map(line => {
+            const [name, symref] = line.split('\0');
+            return { name, symref };
+        })
+        .filter(branch => !branch.symref && branch.name.includes('/'))
+        .map(branch => ({
+            name: branch.name,
+            localName: branch.name.slice(branch.name.indexOf('/') + 1)
+        }))
+        .sort((left, right) => left.name.localeCompare(right.name));
+}
+
+async function promptForNewBranchName(repoPath: string): Promise<string | undefined> {
+    const branchName = await vscode.window.showInputBox({
+        title: 'Create New Branch',
+        prompt: 'Enter the new branch name',
+        placeHolder: 'feature/my-new-feature',
+        validateInput: async (value) => {
+            const trimmedValue = value.trim();
+            if (!trimmedValue) {
+                return 'Branch name cannot be empty';
+            }
+            if (!await isValidBranchName(repoPath, trimmedValue)) {
+                return 'Enter a valid Git branch name';
+            }
+            if (await branchExists(repoPath, trimmedValue)) {
+                return `Branch "${trimmedValue}" already exists`;
+            }
+            return null;
         }
     });
 
-    context.subscriptions.push(disposable);
+    return branchName?.trim();
+}
+
+async function branchExists(repoPath: string, branchName: string): Promise<boolean> {
+    try {
+        await execGit(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoPath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function isValidBranchName(repoPath: string, branchName: string): Promise<boolean> {
+    try {
+        await execGit(['check-ref-format', '--branch', branchName], repoPath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function chooseWorktreePath(defaultPath: string, alwaysChooseLocation: boolean): Promise<string | undefined> {
+    const defaultPathExists = fs.existsSync(defaultPath);
+    if (!alwaysChooseLocation && !defaultPathExists) {
+        return defaultPath;
+    }
+
+    if (defaultPathExists) {
+        vscode.window.showWarningMessage(`The default worktree path already exists: ${defaultPath}`);
+    }
+    let suggestedPath = defaultPathExists ? `${defaultPath}-worktree` : defaultPath;
+
+    while (true) {
+        const selectedUri = await vscode.window.showSaveDialog({
+            title: 'Choose Worktree Location',
+            defaultUri: vscode.Uri.file(suggestedPath),
+            saveLabel: 'Create Worktree Here'
+        });
+        if (!selectedUri) {
+            return undefined;
+        }
+        if (!fs.existsSync(selectedUri.fsPath)) {
+            return selectedUri.fsPath;
+        }
+
+        vscode.window.showErrorMessage(`The selected path already exists: ${selectedUri.fsPath}`);
+        suggestedPath = `${selectedUri.fsPath}-worktree`;
+    }
+}
+
+function getDefaultWorktreePath(branchName: string): string {
+    return path.join(os.homedir(), branchName);
+}
+
+function formatHomePath(filePath: string): string {
+    const relativePath = path.relative(os.homedir(), filePath);
+    return relativePath && !relativePath.startsWith('..')
+        ? path.join('~', relativePath)
+        : filePath;
+}
+
+function getWorktreeAddArgs(target: WorktreeTarget, worktreePath: string): string[] {
+    if (target.mode === 'new') {
+        return ['worktree', 'add', '-b', target.branchName, worktreePath];
+    }
+    if (target.mode === 'remote' && target.remoteRef) {
+        return ['worktree', 'add', '--track', '-b', target.branchName, worktreePath, target.remoteRef];
+    }
+    return ['worktree', 'add', worktreePath, target.branchName];
 }
 
 function getConfiguredCopyPaths(repoPath: string): string[] | undefined {

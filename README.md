@@ -4,7 +4,7 @@ Quick Worktree is a VS Code extension for creating Git worktrees from the comman
 
 ## Features
 
-- Creates a new branch and Git worktree from the active workspace.
+- Creates a Git worktree from a new, existing local, or remote branch.
 - Places the worktree under your home directory using the branch name as the path.
 - Optionally copies configured files or directories from the source workspace into the new worktree.
 - Offers to open the new worktree in a separate VS Code window after creation.
@@ -12,17 +12,25 @@ Quick Worktree is a VS Code extension for creating Git worktrees from the comman
 ## Usage
 
 1. Open a Git repository in VS Code.
-2. Run `Quick Worktree: Create New Worktree` from the command palette.
-3. Enter a branch name, for example `feature/add-login`.
+2. Run `Quick Worktree: Create Worktree` from the command palette.
+3. Select an existing branch or choose `Create new branch...`.
 4. After creation, choose `Open in New Window` if you want to switch to the new worktree.
 
-The extension runs:
+To choose a worktree directory for a single creation, run `Quick Worktree: Create Worktree at Custom Location`. The regular command continues to use the default path without prompting.
+
+For a new branch, the extension runs:
 
 ```sh
 git worktree add -b <branch-name> <home-directory>/<branch-name>
 ```
 
-Branch names cannot be empty or contain whitespace.
+For an existing local branch, it runs:
+
+```sh
+git worktree add <home-directory>/<branch-name> <branch-name>
+```
+
+Remote-only branches are created locally as tracking branches. Branches already checked out in another worktree are shown as in use and can be opened from the branch picker.
 
 ## Copying Files Into New Worktrees
 
